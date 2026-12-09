@@ -1,0 +1,34 @@
+name: oidc-token-probe
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+  id-token: write
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - name: env presence
+        run: |
+          for v in ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN GITHUB_REPOSITORY GITHUB_REPOSITORY_OWNER GITHUB_EVENT_NAME GITHUB_ACTOR GITHUB_JOB GITHUB_REF; do
+            eval "val=\${$v}"
+            if [ -z "$val" ]; then echo "$v=<empty>"; else echo "$v=<set:${#val}chars>"; fi
+          done
+          echo "url_host=$(printf '%s' "$ACTIONS_ID_TOKEN_REQUEST_URL" | cut -d/ -f3)"
+      - name: fetch jwt
+        run: |
+          set -e
+          curl -sS -m 20 -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=https://iam.googleapis.com/projects/-/locations/global/workloadIdentityPools/-/providers/-" -o resp.json
+          python3 -c "import json;d=json.load(open('resp.json'));open('jwt.txt','w').write(d['value']);print('jwt_len',len(d['value']));print('jwt_prefix20',d['value'][:20])"
+          python3 -c "import json,base64;tok=open('jwt.txt').read().strip();p=tok.split('.')[1];p+='='*(-len(p)%4);c=json.loads(base64.urlsafe_b64decode(p));print('CLAIMS_START');[print(k,'=',c.get(k)) for k in ('iss','aud','sub','repository','repository_owner','ref','ref_type','event_name','actor','job_workflow_ref','workflow_ref','runner_environment','sha','repository_visibility')];print('all_keys','=',sorted(c.keys()))"
+      - name: sts exchanges
+        run: |
+          set +e
+          TOK=$(cat jwt.txt)
+          echo "=== A: placeholder provider path ==="
+          curl -sS -m 25 -w '\nHTTP %{http_code}\n' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"//iam.googleapis.com/projects/-/locations/global/workloadIdentityPools/-/providers/-\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"$TOK\"}" | head -c 700
+          echo
+          echo "=== B: numeric project 000000000000 ==="
+          curl -sS -m 25 -w '\nHTTP %{http_code}\n' -X POST https://sts.googleapis.com/v1/token -H 'Content-Type: application/json' -d "{\"audience\":\"//iam.googleapis.com/projects/000000000000/locations/global/workloadIdentityPools/gh/providers/gh\",\"grantType\":\"urn:ietf:params:oauth:grant-type:token-exchange\",\"requestedTokenType\":\"urn:ietf:params:oauth:token-type:access_token\",\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"subjectTokenType\":\"urn:ietf:params:oauth:token-type:jwt\",\"subjectToken\":\"$TOK\"}" | head -c 700
+          echo
+          echo "=== C: unauth GET on GKE clusters (informative) ==="
+          curl -sS -m 20 -w '\nHTTP %{http_code}\n' "https://container.googleapis.com/v1/projects/prj-d-gke-a21f/locations/-/clusters" | head -c 400
